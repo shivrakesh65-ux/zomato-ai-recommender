@@ -45,7 +45,7 @@ return fewer than N rather than padding with weak matches.
 
 Return ONLY valid JSON, no markdown: { ...schema below... }  Return up to N in ranked order.
 ```
-**Follow-up prompt:** receives the current results and the original preferences. It answers only from that data and says so when the data has no answer. It returns `{"answer": ...}`, or `{"refusal": ...}` if the question is off-topic. Temperature is 0.3 for both prompts.
+**Follow-up prompt:** the server re-reads the **full dataset record** of each recommended restaurant (dishes it's known for, table booking, online ordering, type, area, rating, cost) together with its rank. It also receives the original preferences and the last 6 turns of conversation. It resolves references like "the second one", compares or re-ranks the results for a new need, and may use general food knowledge. Restaurant facts come only from the records; missing facts are stated as missing, never invented. It returns `{"answer": ...}`, or `{"refusal": ...}` if the question is off-topic. Temperature is 0.3 for both prompts.
 
 ## Response schema
 LLM output:
@@ -69,6 +69,7 @@ The LLM returns only an `id` and a reason. Name, rating and cost are always take
 | v1 | Free-text "rank these restaurants and explain" with the candidates as a plain list | Baseline. The output was hard to parse, and the model sometimes renamed restaurants or added ones not in the data. |
 | v2 | Candidates sent as JSON with an `id`; strict JSON output with `id` + `reason`; explicit ranking criteria (preference fit → rating/votes → value); temperature 0.3 | Made the output machine-parseable and stopped invented restaurants (only IDs are accepted). The criteria made explanations cite real attributes instead of generic praise. |
 | v3 | Added the SCOPE RULE with a `refusal` output; excludes options that conflict with preferences; "up to N" instead of exactly N; added the follow-up prompt grounded in the current results | Testing showed padding (e.g. a hookah lounge returned for "family-friendly") and no defence against off-topic or prompt-injection input in the free-text field. |
+| v4 | The follow-up now gets full server-side records (dishes, booking, delivery) plus rank and conversation history | v3 follow-ups could only see name, rating and cost, so common questions ("does it take bookings?", "what is the second one known for?") got "not in data". Reading records on the server also stops a tampered client from injecting fake facts. |
 
 ## How the scope limit is enforced (defence in depth)
 1. **Input validation:** a Pydantic model limits the budget to `low|medium|high`, the rating to 0–5, and free text to 300 characters.
@@ -89,4 +90,4 @@ uvicorn app:app --reload      # open http://127.0.0.1:8000
 ## API
 - `GET /api/options` returns the locations and cuisines for autocomplete
 - `POST /api/recommend` takes `{"location","budget","cuisine","min_rating","extras"}`
-- `POST /api/followup` takes `{"question","prefs","results"}`
+- `POST /api/followup` takes `{"question","prefs","results","history"}`

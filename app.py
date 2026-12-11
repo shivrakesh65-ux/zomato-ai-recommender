@@ -228,37 +228,71 @@ def recommend(p: Prefs):
             "candidates_considered": len(cands), "results": results[: p.top_n]}
 
 
-# ---------- Follow-up questions (grounded only in the current results) ----------
+# ---------- Follow-up questions (grounded in the full dataset records of the current results) ----------
+class Turn(BaseModel):
+    q: str = Field(..., max_length=300)
+    a: str = Field("", max_length=1500)
+
+
 class FollowUp(BaseModel):
     question: str = Field(..., min_length=2, max_length=300)
     prefs: Prefs
     results: list[dict] = Field(default_factory=list, max_length=10)
+    history: list[Turn] = Field(default_factory=list, max_length=6)
 
 
-def followup_prompt(f: FollowUp) -> str:
-    return f"""You are a restaurant assistant. The user already received these recommendations:
-{json.dumps(f.results, ensure_ascii=False)}
-Their original preferences: {f.prefs.model_dump_json()}
+def full_records(results: list[dict]) -> list[dict]:
+    """Re-read each result from the dataset (server-side) so the LLM sees every field, not client-sent text."""
+    out = []
+    for rank, r in enumerate(results, 1):
+        m = DF[(DF["name"] == r.get("name")) & (DF["location"] == r.get("location"))]
+        if m.empty:
+            continue
+        x = m.iloc[0]
+        out.append({"rank": rank, "name": x["name"], "location": x["location"], "area": x["area"],
+                    "cuisines": x["cuisines"], "rating": None if pd.isna(x["rating"]) else float(x["rating"]),
+                    "votes": int(x["votes"] or 0), "cost_for_two": int(x["cost"]), "type": x["rest_type"],
+                    "known_for_dishes": x["dish_liked"] or "not listed", "listed_as": x["category"],
+                    "online_order": x["online_order"], "table_booking": x["book_table"],
+                    "why_recommended": str(r.get("explanation", ""))[:300]})
+    return out
 
-Follow-up question: {f.question}
 
-Answer ONLY from the restaurant data above (name, location, cuisines, rating, votes, cost, type, explanation).
-If the data does not contain the answer, say so plainly. Never invent restaurants, menus, prices or facts.
-If the question is not about these restaurants or choosing where to eat, return exactly
-{{"refusal": "<one polite sentence>"}}.
-Otherwise return ONLY JSON: {{"answer": "2-4 sentence answer"}}"""
+def followup_prompt(f: FollowUp, records: list[dict]) -> str:
+    convo = "\n".join(f"User: {t.q}\nAssistant: {t.a}" for t in f.history) or "(none)"
+    return f"""You are a friendly restaurant assistant for Bangalore. The user received these ranked recommendations
+(full dataset records):
+{json.dumps(records, ensure_ascii=False)}
+
+Original preferences: {f.prefs.model_dump_json()}
+
+Conversation so far:
+{convo}
+
+New follow-up question: {f.question}
+
+How to answer:
+- Resolve references like "the second one", "that place", "it" using rank and the conversation so far.
+- Facts about these restaurants (dishes, booking, delivery, cost, rating, type, area) must come ONLY from the
+  records above. If a fact is not in the records, say so and suggest checking the restaurant's Zomato page.
+  Never invent menus, prices, timings, addresses or restaurants.
+- You may compare the restaurants, re-rank them for a new need (e.g. lunch vs dinner, cheapest, most reliable rating)
+  and use general food knowledge (e.g. what a dish or cuisine is).
+- If the question is unrelated to food, dining or these restaurants, return exactly {{"refusal": "<one polite sentence>"}}.
+Otherwise return ONLY JSON: {{"answer": "2-5 sentence answer naming the restaurants you refer to"}}"""
 
 
 @app.post("/api/followup")
 def followup(f: FollowUp):
     if out_of_scope(f.question):
         return {"refusal": REFUSAL, "source": "guard"}
-    if not f.results:
+    records = full_records(f.results)
+    if not records:
         raise HTTPException(400, "Run a search first, then ask a follow-up.")
     if not LLM_KEY:
         return {"answer": "Follow-up questions need an LLM key (set LLM_API_KEY).", "source": "fallback"}
     try:
-        out = call_llm(followup_prompt(f))
+        out = call_llm(followup_prompt(f, records))
     except Exception as e:
         print("Follow-up error:", e)
         raise HTTPException(502, "The AI service is unavailable right now. Please try again.")
