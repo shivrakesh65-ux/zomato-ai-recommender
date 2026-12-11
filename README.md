@@ -8,6 +8,7 @@ Recommends Bangalore restaurants from the Zomato dataset based on location, budg
 | Backend | Python 3, FastAPI, Uvicorn |
 | Data | pandas; [ManikaSaini/zomato-restaurant-recommendation](https://huggingface.co/datasets/ManikaSaini/zomato-restaurant-recommendation) (51k listings → 12,086 unique restaurants) |
 | LLM | Any OpenAI-compatible Chat Completions API (default: Groq, Llama 3.3 70B), called with `requests` (no SDK) |
+| Live data | Google Places API (New), Text Search; optional, enabled by `GOOGLE_PLACES_API_KEY` |
 | Frontend | Single HTML page with vanilla JavaScript, served by FastAPI |
 | Hosting | Render (free web service) |
 
@@ -21,6 +22,13 @@ Follow-up box ─► /api/followup ─► scope guard ─► LLM answers ONLY fr
 **Data ingestion (`load_data`):** reads only the 12 needed columns; parses ratings (`4.1/5`, `NEW`, `-`) and costs (`1,200`); merges the same outlet listed under several categories; caches the result to `data/restaurants_clean.csv` (1.7 MB).
 
 **Budget bands (cost for two):** low ≤ ₹500 · medium ₹501–1500 · high > ₹1500.
+
+## Live data (Google Places)
+The Zomato dataset is a static snapshot. With `GOOGLE_PLACES_API_KEY` set:
+- Each result card gets a **📍 Live info** button showing open now, today's hours, address, phone, good for groups or kids, reservable, outdoor seating, the current Google rating and a Maps link.
+- Follow-up questions about hours, location, contact details, parking, groups, seating, accessibility and so on fetch live data and attach it to each record as `live_google`. The AI labels these facts as coming from Google Maps.
+- **Safeguards:** a match is accepted only if the Google name shares a word with the dataset name, so a nearby wrong place isn't used. Results are cached for 24 hours to save quota. Live data is fetched only when the question needs it. Without a key, the app behaves exactly as before.
+- **Known limit:** no public source (Zomato or Google) publishes exact seating capacity. The AI says so and uses good for groups, reservable and dine-in as the closest indicators.
 
 ## System prompt (v3, current)
 The candidates are sent as a compact JSON array with an `id` per row.
@@ -70,6 +78,7 @@ The LLM returns only an `id` and a reason. Name, rating and cost are always take
 | v2 | Candidates sent as JSON with an `id`; strict JSON output with `id` + `reason`; explicit ranking criteria (preference fit → rating/votes → value); temperature 0.3 | Made the output machine-parseable and stopped invented restaurants (only IDs are accepted). The criteria made explanations cite real attributes instead of generic praise. |
 | v3 | Added the SCOPE RULE with a `refusal` output; excludes options that conflict with preferences; "up to N" instead of exactly N; added the follow-up prompt grounded in the current results | Testing showed padding (e.g. a hookah lounge returned for "family-friendly") and no defence against off-topic or prompt-injection input in the free-text field. |
 | v4 | The follow-up now gets full server-side records (dishes, booking, delivery) plus rank and conversation history | v3 follow-ups could only see name, rating and cost, so common questions ("does it take bookings?", "what is the second one known for?") got "not in data". Reading records on the server also stops a tampered client from injecting fake facts. |
+| v5 | Optional `live_google` block in follow-up records, with rules to prefer it for current facts, cite Google Maps, and state that seating capacity is unpublished | The dataset is a static snapshot and can't answer "is it open now?", "where is it?" or "can it seat 12?". Live data fills that gap without letting the model guess. |
 
 ## How the scope limit is enforced (defence in depth)
 1. **Input validation:** a Pydantic model limits the budget to `low|medium|high`, the rating to 0–5, and free text to 300 characters.
@@ -85,9 +94,10 @@ pip install -r requirements.txt
 cp .env.example .env          # add LLM_API_KEY (free key: console.groq.com)
 uvicorn app:app --reload      # open http://127.0.0.1:8000
 ```
-**Deploy on Render:** set the build command to `pip install -r requirements.txt`, the start command to `uvicorn app:app --host 0.0.0.0 --port $PORT`, and add `LLM_API_KEY` as an environment variable.
+**Deploy on Render:** set the build command to `pip install -r requirements.txt`, the start command to `uvicorn app:app --host 0.0.0.0 --port $PORT`, and add `LLM_API_KEY` (and optionally `GOOGLE_PLACES_API_KEY`) as environment variables.
 
 ## API
 - `GET /api/options` returns the locations and cuisines for autocomplete
 - `POST /api/recommend` takes `{"location","budget","cuisine","min_rating","extras"}`
+- `GET /api/live?name=&location=` returns live Google Places details for one restaurant
 - `POST /api/followup` takes `{"question","prefs","results","history"}`

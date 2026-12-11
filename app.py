@@ -1,7 +1,7 @@
 """AI-Powered Restaurant Recommender (Zomato dataset + LLM).
 Run: uvicorn app:app --reload   then open http://127.0.0.1:8000
 """
-import json, math, os, re
+import json, math, os, re, time
 from pathlib import Path
 
 import pandas as pd
@@ -26,6 +26,7 @@ BUDGET = {"low": (0, 500), "medium": (501, 1500), "high": (1501, 10**6)}
 LLM_KEY = os.getenv("LLM_API_KEY", "")
 LLM_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 LLM_MODEL = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+PLACES_KEY = os.getenv("GOOGLE_PLACES_API_KEY", "")
 
 
 # ---------- 1. Data ingestion & preprocessing ----------
@@ -182,6 +183,55 @@ def fallback(p: Prefs, cands: pd.DataFrame) -> dict:
             "recommendations": recs}
 
 
+# ---------- Live data: Google Places API (New) ----------
+PLACES_FIELDS = ",".join("places." + f for f in [
+    "displayName", "formattedAddress", "businessStatus", "currentOpeningHours.openNow",
+    "regularOpeningHours.weekdayDescriptions", "nationalPhoneNumber", "websiteUri", "googleMapsUri",
+    "rating", "userRatingCount", "reservable", "dineIn", "takeout", "delivery", "goodForGroups",
+    "goodForChildren", "outdoorSeating", "parkingOptions", "accessibilityOptions", "servesVegetarianFood"])
+LIVE_WORDS = re.compile(r"open|clos|hour|timing|time|address|where|locat|direction|map|phone|call|contact|"
+                        r"number|website|parking|park|seat|capacity|group|people|kids|child|family|outdoor|"
+                        r"wheelchair|access|veg|reserv|book|still|current|now|today|live|google", re.I)
+_live_cache: dict = {}
+
+
+def live_details(name: str, location: str) -> dict | None:
+    """Current details from Google Places for one restaurant; None if no key, no match or error. Cached 24h."""
+    if not PLACES_KEY:
+        return None
+    key = (name.lower(), location.lower())
+    hit = _live_cache.get(key)
+    if hit and time.time() - hit[0] < 86400:
+        return hit[1]
+    data = None
+    try:
+        r = requests.post("https://places.googleapis.com/v1/places:searchText", timeout=15,
+                          headers={"X-Goog-Api-Key": PLACES_KEY, "X-Goog-FieldMask": PLACES_FIELDS},
+                          json={"textQuery": f"{name}, {location}, Bengaluru", "regionCode": "IN", "maxResultCount": 1})
+        r.raise_for_status()
+        places = r.json().get("places", [])
+        if places:
+            pl = places[0]
+            gname = pl.get("displayName", {}).get("text", "")
+            words = {w for w in re.findall(r"[a-z0-9]{3,}", name.lower())}
+            if not words or words & set(re.findall(r"[a-z0-9]{3,}", gname.lower())):  # guard against a wrong match
+                data = {"source": "Google Maps (live)", "google_name": gname,
+                        "address": pl.get("formattedAddress"), "business_status": pl.get("businessStatus"),
+                        "open_now": pl.get("currentOpeningHours", {}).get("openNow"),
+                        "weekly_hours": pl.get("regularOpeningHours", {}).get("weekdayDescriptions"),
+                        "phone": pl.get("nationalPhoneNumber"), "website": pl.get("websiteUri"),
+                        "maps_url": pl.get("googleMapsUri"), "google_rating": pl.get("rating"),
+                        "google_reviews": pl.get("userRatingCount"),
+                        **{k: pl.get(k) for k in ["reservable", "dineIn", "takeout", "delivery", "goodForGroups",
+                                                  "goodForChildren", "outdoorSeating", "servesVegetarianFood",
+                                                  "parkingOptions", "accessibilityOptions"]}}
+    except Exception as e:
+        print("Places error:", e)
+        return None  # don't cache errors
+    _live_cache[key] = (time.time(), data)
+    return data
+
+
 # ---------- API ----------
 app = FastAPI(title="Zomato AI Recommender")
 
@@ -193,7 +243,17 @@ def index():
 
 @app.get("/api/options")
 def options():
-    return {"locations": LOCATIONS, "cuisines": CUISINES, "llm_enabled": bool(LLM_KEY)}
+    return {"locations": LOCATIONS, "cuisines": CUISINES, "llm_enabled": bool(LLM_KEY), "live_enabled": bool(PLACES_KEY)}
+
+
+@app.get("/api/live")
+def live(name: str, location: str):
+    if not PLACES_KEY:
+        raise HTTPException(503, "Live details are not enabled (set GOOGLE_PLACES_API_KEY).")
+    d = live_details(name[:120], location[:80])
+    if not d:
+        raise HTTPException(404, "No live listing found for this restaurant on Google Maps.")
+    return d
 
 
 @app.post("/api/recommend")
@@ -273,8 +333,11 @@ New follow-up question: {f.question}
 
 How to answer:
 - Resolve references like "the second one", "that place", "it" using rank and the conversation so far.
-- Facts about these restaurants (dishes, booking, delivery, cost, rating, type, area) must come ONLY from the
-  records above. If a fact is not in the records, say so and suggest checking the restaurant's Zomato page.
+- Facts about these restaurants must come ONLY from the records above. "live_google" (when present) is current
+  data from Google Maps: prefer it for hours, open now, address, phone, parking, groups, children, outdoor seating,
+  reservations and accessibility, and say "according to Google Maps". The other fields are from the Zomato dataset.
+- Exact seating capacity is not published by any source: say so, then use goodForGroups / reservable / dineIn
+  as the closest indicators. If a fact is in neither source, say so and suggest calling the restaurant.
   Never invent menus, prices, timings, addresses or restaurants.
 - You may compare the restaurants, re-rank them for a new need (e.g. lunch vs dinner, cheapest, most reliable rating)
   and use general food knowledge (e.g. what a dish or cuisine is).
@@ -287,6 +350,9 @@ def followup(f: FollowUp):
     if out_of_scope(f.question):
         return {"refusal": REFUSAL, "source": "guard"}
     records = full_records(f.results)
+    if records and PLACES_KEY and LIVE_WORDS.search(f.question):
+        for rec in records:
+            rec["live_google"] = live_details(rec["name"], rec["location"]) or "no live listing found"
     if not records:
         raise HTTPException(400, "Run a search first, then ask a follow-up.")
     if not LLM_KEY:
