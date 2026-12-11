@@ -16,7 +16,8 @@ button:disabled{opacity:.6}
 .card h3{margin:0 0 4px}.meta{font-size:13px;color:#666}.why{margin-top:8px;font-size:14px;line-height:1.45}
 .rt{background:#267e3e;color:#fff;border-radius:6px;padding:3px 8px;font-weight:700;font-size:14px;height:fit-content;text-align:center}
 .rt small{display:block;font-weight:400;font-size:11px}.cost{font-size:13px;margin-top:6px;text-align:right}
-.err{color:#b00020;margin-top:16px}.tag{font-size:12px;color:#888;margin-top:6px}
+.err{color:#b00020;margin-top:16px}.refuse{background:#fff8e1;border-left:4px solid #f5a623;padding:14px 16px;border-radius:8px;margin:20px 0}
+#fu{display:none;background:#fff;border-radius:12px;padding:16px;margin-top:16px;box-shadow:0 1px 3px #0001}#fu form{display:flex;gap:8px;padding:0;box-shadow:none}#fu input{flex:1}#fu button{grid-column:auto;width:auto;padding:9px 16px}#fua{margin-top:10px;line-height:1.5}.tag{font-size:12px;color:#888;margin-top:6px}
 </style></head><body>
 <header><h1>🍽️ AI Restaurant Recommender</h1><p>Bangalore restaurants from the Zomato dataset, ranked and explained by an LLM</p></header>
 <main>
@@ -31,8 +32,12 @@ button:disabled{opacity:.6}
 </form>
 <datalist id="locs"></datalist><datalist id="cuis"></datalist>
 <div id="summary"></div><div id="out"></div>
+<div id="fu"><b>Ask a follow-up about these results</b>
+  <form id="fuf"><input id="fuq" maxlength="300" placeholder="e.g. Which of these is best for a quick weekday lunch?"><button id="fub">Ask</button></form>
+  <div id="fua"></div></div>
 </main>
 <script>
+let lastPrefs=null,lastResults=[];
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 fetch('/api/options').then(r=>r.json()).then(o=>{
   $('#locs').innerHTML=o.locations.map(x=>`<option value="${esc(x)}">`).join('');
@@ -40,18 +45,29 @@ fetch('/api/options').then(r=>r.json()).then(o=>{
 });
 $('#f').onsubmit=async e=>{
   e.preventDefault();const b=$('#btn');b.disabled=true;b.textContent='Thinking…';
-  $('#out').innerHTML='';$('#summary').style.display='none';
+  $('#out').innerHTML='';$('#summary').style.display='none';$('#fu').style.display='none';$('#fua').innerHTML='';
   const body=Object.fromEntries(new FormData(e.target));body.min_rating=+body.min_rating;
   try{
     const r=await fetch('/api/recommend',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const d=await r.json(); if(!r.ok) throw new Error(d.detail||'Request failed');
+    if(d.refusal){$('#out').innerHTML=`<div class="refuse">🚫 ${esc(d.refusal)}</div>`;throw null}
+    lastPrefs=body;lastResults=d.results;$('#fu').style.display='block';
     $('#summary').style.display='block';
     $('#summary').innerHTML=`<b>Summary</b><br>${esc(d.summary)}<div class="tag">${d.source==='llm'?'AI-ranked':'Rule-based ranking'} · ${d.candidates_considered} candidates considered</div>`;
     $('#out').innerHTML=d.results.map((x,i)=>`<div class="card"><div class="rank">${i+1}</div>
       <div><h3>${esc(x.name)}</h3><div class="meta">${esc(x.cuisines)} · ${esc(x.location)}${x.type?' · '+esc(x.type):''}</div>
       <div class="why">💡 ${esc(x.explanation)}</div></div>
       <div><div class="rt">${x.rating??'New'} ★<small>${x.votes} votes</small></div><div class="cost">₹${x.cost} for two</div></div></div>`).join('');
-  }catch(err){$('#out').innerHTML=`<div class="err">${esc(err.message)}</div>`}
+  }catch(err){if(err)$('#out').innerHTML=`<div class="err">${esc(err.message)}</div>`}
   b.disabled=false;b.textContent='Get recommendations';
+};
+$('#fuf').onsubmit=async e=>{
+  e.preventDefault();const q=$('#fuq').value.trim();if(!q)return;const b=$('#fub');b.disabled=true;$('#fua').textContent='Thinking…';
+  try{
+    const r=await fetch('/api/followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,prefs:lastPrefs,results:lastResults})});
+    const d=await r.json(); if(!r.ok) throw new Error(d.detail||'Request failed');
+    $('#fua').innerHTML=d.refusal?`<div class="refuse">🚫 ${esc(d.refusal)}</div>`:`<b>Q:</b> ${esc(q)}<br><b>A:</b> ${esc(d.answer)}`;
+  }catch(err){$('#fua').innerHTML=`<div class="err">${esc(err.message)}</div>`}
+  b.disabled=false;
 };
 </script></body></html>
