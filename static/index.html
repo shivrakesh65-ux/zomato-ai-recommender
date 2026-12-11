@@ -15,6 +15,7 @@ button:disabled{opacity:.6}
 .rank{background:#1c1c1c;color:#fff;border-radius:50%;width:32px;height:32px;display:grid;place-items:center;font-weight:700}
 .card h3{margin:0 0 4px}.meta{font-size:13px;color:#666}.why{margin-top:8px;font-size:14px;line-height:1.45}
 .rt{background:#267e3e;color:#fff;border-radius:6px;padding:3px 8px;font-weight:700;font-size:14px;height:fit-content;text-align:center}
+.lv{margin-top:8px;font-size:13px;background:#f3f7ff;border-radius:8px;padding:8px 10px;display:none}.lb{background:none;border:1px solid #ccc;color:#333;padding:4px 10px;font-size:12px;border-radius:6px;margin-top:8px;cursor:pointer;width:auto;grid-column:auto}
 .rt small{display:block;font-weight:400;font-size:11px}.cost{font-size:13px;margin-top:6px;text-align:right}
 .err{color:#b00020;margin-top:16px}.refuse{background:#fff8e1;border-left:4px solid #f5a623;padding:14px 16px;border-radius:8px;margin:20px 0}
 #fu{display:none;background:#fff;border-radius:12px;padding:16px;margin-top:16px;box-shadow:0 1px 3px #0001}#fu form{display:flex;gap:8px;padding:0;box-shadow:none}#fu input{flex:1}#fu button{grid-column:auto;width:auto;padding:9px 16px}#fua{margin-top:10px;line-height:1.5}.tag{font-size:12px;color:#888;margin-top:6px}
@@ -37,9 +38,9 @@ button:disabled{opacity:.6}
   <div id="fua"></div></div>
 </main>
 <script>
-let lastPrefs=null,lastResults=[],history=[];
+let lastPrefs=null,lastResults=[],history=[],LIVE=false;
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-fetch('/api/options').then(r=>r.json()).then(o=>{
+fetch('/api/options').then(r=>r.json()).then(o=>{LIVE=o.live_enabled;
   $('#locs').innerHTML=o.locations.map(x=>`<option value="${esc(x)}">`).join('');
   $('#cuis').innerHTML=o.cuisines.map(x=>`<option value="${esc(x)}">`).join('');
 });
@@ -56,7 +57,7 @@ $('#f').onsubmit=async e=>{
     $('#summary').innerHTML=`<b>Summary</b><br>${esc(d.summary)}<div class="tag">${d.source==='llm'?'AI-ranked':'Rule-based ranking'} · ${d.candidates_considered} candidates considered</div>`;
     $('#out').innerHTML=d.results.map((x,i)=>`<div class="card"><div class="rank">${i+1}</div>
       <div><h3>${esc(x.name)}</h3><div class="meta">${esc(x.cuisines)} · ${esc(x.location)}${x.type?' · '+esc(x.type):''}</div>
-      <div class="why">💡 ${esc(x.explanation)}</div></div>
+      <div class="why">💡 ${esc(x.explanation)}</div>${LIVE?`<button class="lb" onclick="liveInfo(this,${i})">📍 Live info</button><div class="lv"></div>`:''}</div>
       <div><div class="rt">${x.rating??'New'} ★<small>${x.votes} votes</small></div><div class="cost">₹${x.cost} for two</div></div></div>`).join('');
   }catch(err){if(err)$('#out').innerHTML=`<div class="err">${esc(err.message)}</div>`}
   b.disabled=false;b.textContent='Get recommendations';
@@ -73,4 +74,19 @@ $('#fuf').onsubmit=async e=>{
   }catch(err){box.innerHTML=`<b>You:</b> ${esc(q)}<div class="err">${esc(err.message)}</div>`}
   b.disabled=false;
 };
+async function liveInfo(btn,i){
+  const box=btn.nextElementSibling;box.style.display='block';box.textContent='Checking Google Maps…';
+  const x=lastResults[i];
+  try{
+    const r=await fetch(`/api/live?name=${encodeURIComponent(x.name)}&location=${encodeURIComponent(x.location)}`);
+    const d=await r.json(); if(!r.ok) throw new Error(d.detail||'Not found');
+    const yn=v=>v===true?'Yes':v===false?'No':'—';
+    const today=(d.weekly_hours||[])[(new Date().getDay()+6)%7]||'—';
+    box.innerHTML=`<b>${d.open_now===true?'🟢 Open now':d.open_now===false?'🔴 Closed now':'Hours unknown'}</b>${d.business_status&&d.business_status!=='OPERATIONAL'?' · ⚠️ '+esc(d.business_status):''}<br>
+      🕒 ${esc(today)}<br>📍 ${esc(d.address||'—')}<br>📞 ${esc(d.phone||'—')}<br>
+      👥 Good for groups: ${yn(d.goodForGroups)} · 👶 Kids: ${yn(d.goodForChildren)} · 🪑 Reservable: ${yn(d.reservable)} · 🌳 Outdoor: ${yn(d.outdoorSeating)}<br>
+      ⭐ Google: ${d.google_rating??'—'} (${d.google_reviews??0} reviews) ${d.maps_url?` · <a href="${esc(d.maps_url)}" target="_blank" rel="noopener">Open in Google Maps</a>`:''}
+      <div class="tag">Live from Google Maps · exact seating capacity isn't published by any source</div>`;
+  }catch(err){box.textContent=err.message}
+}
 </script></body></html>
